@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from . import docgen, insights as insights_mod, servicenow as sn, sn_ai
+from . import chatbot_kb, docgen, insights as insights_mod, servicenow as sn, sn_ai
 from .config import DATA_DIR, PUBLIC_API_BASE, SN_IMPORT_TOKEN, SN_MODEL
 from .db import get_db
 from .diffing import line_diff, word_diff
@@ -91,7 +91,7 @@ def overview(bot: Chatbot = Depends(get_bot), cats: set[int] | None = Depends(bo
     imp = db.scalar(select(Activity).where(Activity.chatbot_id == bot.id, Activity.area == "servicenow", Activity.action == "import")
                     .order_by(Activity.id.desc()).limit(1))
     releases = bool(user.is_admin)                     # releases are for admins only
-    v = sn.latest(db, bot) if releases else None
+    v = chatbot_kb.latest(db, bot) if releases else None   # the last Chatbot → Publish version (same fields as SnVersion)
     d = sn.draft(db, bot) if releases else {"counts": {}, "changes": []}
     recent = db.execute(select(SnLinkEvent, SnLink).join(SnLink, SnLink.id == SnLinkEvent.link_id)
                         .where(SnLinkEvent.chatbot_id == bot.id, SnLinkEvent.kind != "baseline")
@@ -279,7 +279,9 @@ def articles(status: str = "queue", category: int | None = None, sub: bool = Tru
     want = set(sn.descendants(db, category) if sub else [category]) if category else None
     ql = (q or "").lower().strip()
     out, total = [], 0
-    which = sn.todo_clause() if status == "queue" else SnArticle.status.in_(status.split(","))
+    sts = status.split(",")
+    # a published article with an edit in draft or review shows under Published and under its edit's stage
+    which = sn.todo_clause() if status == "queue" else SnArticle.status.in_(sts) | ((SnArticle.status == "published") & SnArticle.p_stage.in_(sts))
     rows = db.scalars(select(SnArticle).where(SnArticle.chatbot_id == bot.id, which, article_in(mine)).order_by(SnArticle.id)).all()
     rows = sorted(rows, key=lambda a: ((cats[shown(a)["category_id"]].position if shown(a)["category_id"] in cats else 99999), a.number or "~", a.id))
     for a in rows:
@@ -305,6 +307,10 @@ def review_summary(bot: Chatbot = Depends(get_bot), mine: set[int] | None = Depe
                    db: Session = Depends(get_db)):
     st = dict(db.execute(select(SnArticle.status, func.count()).where(SnArticle.chatbot_id == bot.id, article_in(mine))
                          .group_by(SnArticle.status)).all())
+    for stage, n in db.execute(select(SnArticle.p_stage, func.count()).where(SnArticle.chatbot_id == bot.id, article_in(mine),
+                                                                              SnArticle.status == "published", SnArticle.p_stage.is_not(None))
+                               .group_by(SnArticle.p_stage)).all():
+        st[stage] = st.get(stage, 0) + n                  # counted in its edit's tab too, as the articles list shows it
     flags: dict[str, int] = {}
     kinds: dict[str, int] = {}
     for a in db.scalars(select(SnArticle).where(SnArticle.chatbot_id == bot.id, article_in(mine))):
